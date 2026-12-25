@@ -8,7 +8,8 @@ import requests
 import numpy as np
 from PIL import Image
 import io
-from ocr_module import extract_text, special_character_remover
+import re
+import shutil
 import pandas as pd
 import os
 import tempfile
@@ -16,6 +17,44 @@ from pathlib import Path
 from selenium_grid_manager import build_grid_status_url
 import urllib.request
 import json
+
+try:
+    from ocr_module import extract_text, special_character_remover
+except (ImportError, OSError) as exc:
+    print(f"[CAPTCHA] TrOCR unavailable ({exc}); using Tesseract fallback")
+    import cv2
+    import pytesseract
+
+    tesseract_candidates = [
+        os.getenv("TESSERACT_CMD"),
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    tesseract_cmd = next(
+        (path for path in tesseract_candidates if path and os.path.exists(path)),
+        None,
+    )
+    if not tesseract_cmd:
+        raise RuntimeError(
+            "Tesseract executable not found. Set TESSERACT_CMD or install Tesseract."
+        ) from exc
+
+    pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+    def extract_text(image_array):
+        gray = cv2.cvtColor(image_array, cv2.COLOR_RGB2GRAY)
+        _, threshold = cv2.threshold(
+            gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        text = pytesseract.image_to_string(
+            threshold,
+            config="--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        )
+        return [text.strip()]
+
+    def special_character_remover(raw_output):
+        return re.sub(r"[^A-Za-z0-9]", "", raw_output or "")
 
 
 def setup_driver(headless=False, remote_url=None):
@@ -428,96 +467,101 @@ def enter_mobile_and_vehicle_details(driver, mobile_number="9999999999", vehicle
         return False
 
 
-def solve_captcha(driver):
-    """Solve captcha and submit form. Returns True if successful, False otherwise."""
-    try:
-        # Store current URL to check if page redirects after submission
-        current_url_before = driver.current_url
-        
-        # Wait for captcha image to appear
-        print("Waiting for captcha image...")
-        captcha_img = WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "div.row img[alt='Captcha']"))
-        )
-        
-        # Download and process captcha image
-        print("Downloading captcha image...")
-        captcha_array = get_captcha_image(driver, captcha_img)
-        
-        # Extract text using OCR
-        print("Extracting captcha text using OCR...")
-        extracted_text_list = extract_text(captcha_array)
-        extracted_text = " ".join(extracted_text_list)
-        
-        # Clean the text
-        cleaned_text = special_character_remover(extracted_text)
-        print(f"Extracted captcha text: {cleaned_text}")
-        
-        if not cleaned_text:
-            print("Warning: No text extracted from captcha!")
-            return False
-        
-        # Enter captcha text in the input field
-        print("Entering captcha text...")
-        captcha_input = WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.ID, "UserCaptchaCode"))
-        )
-        captcha_input.clear()
-        captcha_input.send_keys(cleaned_text)
-        time.sleep(1)
-        
-        # Click submit button
-        print("Clicking submit button...")
-        submit_button = WebDriverWait(driver, 10).until(
-            EC.element_to_be_clickable((By.CSS_SELECTOR, "input.btnSubmit"))
-        )
-        # Check if button is disabled
-        if submit_button.get_attribute("disabled"):
-            print("Submit button is disabled. Waiting for it to be enabled...")
-            WebDriverWait(driver, 10).until(
-                lambda d: not submit_button.get_attribute("disabled")
-            )
-        
-        submit_button.click()
-        time.sleep(3)  # Wait for page to process
-        
-        # Check if page redirected (indicates success)
-        current_url_after = driver.current_url
-        if current_url_after != current_url_before:
-            print("Page redirected - captcha was correct!")
-            return True
-        
-        # Check if captcha was wrong
+def solve_captcha(
+    driver,
+    captcha_locator=(By.CSS_SELECTOR, "div.row img[alt='Captcha']"),
+    input_locator=(By.ID, "UserCaptchaCode"),
+    submit_locator=(By.CSS_SELECTOR, "input.btnSubmit"),
+    submit=True,
+    max_attempts=1,
+    refresh_locator=None,
+):
+    """Extract and enter captcha text, optionally submitting the form."""
+    for attempt in range(1, max_attempts + 1):
         try:
-            error_element = driver.find_element(By.ID, "WrongCaptchaError")
-            error_style = error_element.get_attribute("style") or ""
-            
-            # Check if error message is visible (display: inline)
-            if "display: inline" in error_style:
-                print("Captcha was incorrect!")
-                return False
-            else:
-                # Error element exists but is not visible, captcha might be correct
+            current_url_before = driver.current_url
+            print("Waiting for captcha image...")
+            captcha_img = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located(captcha_locator)
+            )
+
+            print("Downloading captcha image...")
+            captcha_array = get_captcha_image(driver, captcha_img)
+
+            print("Extracting captcha text using OCR...")
+            extracted_text = " ".join(extract_text(captcha_array))
+            cleaned_text = special_character_remover(extracted_text)
+            if not cleaned_text:
+                print("Downloaded captcha OCR was empty; trying element screenshot...")
+                screenshot_array = get_captcha_from_screenshot(driver, captcha_img)
+                extracted_text = " ".join(extract_text(screenshot_array))
+                cleaned_text = special_character_remover(extracted_text)
+            print(f"Extracted captcha text: {cleaned_text}")
+
+            if not cleaned_text:
+                raise RuntimeError("No text extracted from captcha")
+
+            print("Entering captcha text...")
+            captcha_input = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located(input_locator)
+            )
+            captcha_input.clear()
+            captcha_input.send_keys(cleaned_text)
+            time.sleep(1)
+
+            if not submit:
+                return True
+
+            print("Clicking submit button...")
+            submit_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable(submit_locator)
+            )
+            if submit_button.get_attribute("disabled"):
+                print("Submit button is disabled. Waiting for it to be enabled...")
+                WebDriverWait(driver, 10).until(
+                    lambda d: not submit_button.get_attribute("disabled")
+                )
+
+            submit_button.click()
+            time.sleep(3)
+
+            if driver.current_url != current_url_before:
+                print("Page redirected - captcha was correct!")
+                return True
+
+            try:
+                error_element = driver.find_element(By.ID, "WrongCaptchaError")
+                error_style = error_element.get_attribute("style") or ""
+                if "display: inline" in error_style:
+                    print("Captcha was incorrect!")
+                    return False
                 print("Captcha appears to be correct (no error message visible)!")
                 return True
-        except Exception as e:
-            # If error element is not found, check if we're still on the form page
-            # If form elements are gone, might have succeeded
-            try:
-                driver.find_element(By.ID, "UserCaptchaCode")
-                # Still on form page, but no error - might be success
-                print("No error element found and still on form page - assuming success")
-                return True
-            except:
-                # Form elements gone, likely redirected or page changed
-                print("Form elements not found - assuming successful submission")
-                return True
-            
-    except Exception as e:
-        print(f"Error solving captcha: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return False
+            except Exception:
+                try:
+                    driver.find_element(By.ID, "UserCaptchaCode")
+                    print("No error element found and still on form page - assuming success")
+                    return True
+                except Exception:
+                    print("Form elements not found - assuming successful submission")
+                    return True
+        except Exception as exc:
+            print(f"Error solving captcha (attempt {attempt}/{max_attempts}): {exc}")
+            if attempt < max_attempts:
+                if refresh_locator:
+                    try:
+                        refresh_button = WebDriverWait(driver, 5).until(
+                            EC.element_to_be_clickable(refresh_locator)
+                        )
+                        refresh_button.click()
+                        time.sleep(1)
+                    except Exception as refresh_exc:
+                        print(f"Could not refresh captcha: {refresh_exc}")
+                else:
+                    driver.refresh()
+                    time.sleep(1)
+
+    return False
 
 
 def process_vehicles_flow(driver, df, vehicle_col, pending_df, mobile_number, output_excel_file, input_excel_file):

@@ -12,6 +12,7 @@ import psycopg2
 from psycopg2 import extras
 from typing import Tuple
 from config import DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER, SELENIUM_PROCESSING, SELENIUM_REMOTE_URL
+from IHMCL_bot_selenium import solve_captcha
 from selenium_grid_manager import assert_grid_ready
 from vehicle_number_utils import is_vehicle_number_eligible, normalize_vehicle_number
 
@@ -83,9 +84,7 @@ def setup_driver(remote_url=None):
     try:
         options = webdriver.ChromeOptions()
         
-        # Basic options
-        options.add_argument('--disable-images')
-        options.add_argument('--blink-settings=imagesEnabled=false')
+        # Keep the browser headed and allow the site to load images/popups.
         options.add_argument('--disable-gpu')
         options.page_load_strategy = 'normal'
         
@@ -101,15 +100,19 @@ def setup_driver(remote_url=None):
         options.add_argument('--remote-allow-origins=*')
         options.add_argument('--disable-web-security')
         options.add_argument('--allow-running-insecure-content')
+        options.add_argument('--disable-popup-blocking')
+        options.add_argument('--disable-blink-features=AutomationControlled')
+        options.add_experimental_option('excludeSwitches', ['enable-automation'])
+        options.add_experimental_option('useAutomationExtension', False)
         
         # User agent to avoid detection
         options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
         
         # Preferences
         prefs = {
-            "profile.managed_default_content_settings.images": 2,
+            "profile.managed_default_content_settings.images": 1,
             "profile.default_content_setting_values.notifications": 2,
-            "profile.default_content_settings.popups": 0
+            "profile.default_content_settings.popups": 1
         }
         options.add_experimental_option("prefs", prefs)
 
@@ -605,6 +608,19 @@ def process_single_vehicle(driver, wait, vehicle_no, idx, df):
                 input_element.clear()
                 input_element.send_keys(vehicle_no)
                 print("[OK] Vehicle number entered")
+
+            if not solve_captcha(
+                driver,
+                captcha_locator=(By.CSS_SELECTOR, "img[src*='DispplayCaptcha']"),
+                input_locator=(
+                    By.XPATH,
+                    "//img[contains(@src,'DispplayCaptcha')]/following::input[1]",
+                ),
+                submit=False,
+                max_attempts=3,
+                refresh_locator=(By.ID, "captcha_image_btn"),
+            ):
+                raise RuntimeError("Could not solve CAPTCHA")
 
             get_details_xpath = "//button[.//span[contains(text(), 'Get Details')]]"
             try:
