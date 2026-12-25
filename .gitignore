@@ -1,0 +1,35 @@
+# Local environment
+.env
+
+# Excel workbooks, templates, and add-ins
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
+*.xlt
+*.xltx
+*.xltm
+*.xla
+*.xlam
+
+# Data files and archives
+*.csv
+*.json
+*.rar
+*.zip
+*.7z
+
+# Python and tool caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.cache/
+*.cache
+
+# Temporary files
+*.tmp
+*.temp
