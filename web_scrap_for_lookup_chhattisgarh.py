@@ -732,20 +732,62 @@ def details_popup_is_visible(driver):
         return False
 
 
+def verification_code_mismatch_popup_is_visible(driver):
+    """Return True for the specific Verification Code mismatch popup."""
+    try:
+        popups = driver.find_elements(By.ID, "popup_content")
+        return any(
+            popup.is_displayed()
+            and "verification code mismatch" in popup.text.casefold()
+            for popup in popups
+        )
+    except Exception:
+        return False
+
+
 def wait_for_details_response(driver, timeout=3):
-    """Wait briefly for either the no-data popup or a populated GVW field."""
+    """Wait for a popup, a populated GVW field, or a verification mismatch."""
     response_deadline = time.monotonic() + timeout
     while time.monotonic() < response_deadline:
+        if verification_code_mismatch_popup_is_visible(driver):
+            return "verification_mismatch", {}
+
         if details_popup_is_visible(driver):
-            return True, False, {}
+            return "popup", {}
 
         loaded_fields = get_loaded_detail_fields(driver)
         if loaded_fields:
-            return False, True, loaded_fields
+            return "data", loaded_fields
 
         time.sleep(0.5)
 
-    return False, False, {}
+    return None, {}
+
+
+def handle_verification_code_mismatch(
+    driver, wait, vehicle_no, retry_count, max_retries, df, idx
+):
+    """Dismiss a verification mismatch and return the next retry count."""
+    print(f"[WARNING] Verification Code mismatch for {vehicle_no}; clicking Ok")
+    ok_button_xpath = (
+        "//div[@id='popup_content']//button["
+        ".//span[normalize-space()='Ok' or normalize-space()='OK']"
+        "]"
+    )
+    if not safe_click(driver, wait, ok_button_xpath, "Verification mismatch Ok button"):
+        print("[WARNING] Could not click the verification mismatch Ok button")
+
+    if retry_count < max_retries:
+        next_retry_count = retry_count + 1
+        print(
+            f"[RETRY] Retrying vehicle {vehicle_no} after verification mismatch "
+            f"({next_retry_count}/{max_retries})..."
+        )
+        return next_retry_count
+
+    print(f"[SKIP] Verification mismatch persisted for {vehicle_no}; skipping vehicle")
+    df.at[idx, "Weight"] = "N/A"
+    return None
 
 
 def click_get_details(driver, wait):
@@ -951,12 +993,19 @@ def process_single_vehicle(driver, wait, vehicle_no, idx, df):
             click_get_details(driver, wait)
 
             print("Waiting 3 seconds for vehicle details...")
-            popup_appeared = False
-            data_appeared = False
-            loaded_fields = {}
-            popup_appeared, data_appeared, loaded_fields = wait_for_details_response(
-                driver, timeout=3
-            )
+            response_status, loaded_fields = wait_for_details_response(driver, timeout=3)
+
+            if response_status == "verification_mismatch":
+                next_retry_count = handle_verification_code_mismatch(
+                    driver, wait, vehicle_no, retry_count, max_retries, df, idx
+                )
+                if next_retry_count is not None:
+                    retry_count = next_retry_count
+                    continue
+                return driver, wait, True
+
+            popup_appeared = response_status == "popup"
+            data_appeared = response_status == "data"
 
             if popup_appeared:
                 print("Popup detected - no data available")
@@ -974,9 +1023,21 @@ def process_single_vehicle(driver, wait, vehicle_no, idx, df):
                 )
                 click_get_details(driver, wait)
                 print("Waiting another 3 seconds for vehicle details...")
-                popup_appeared, data_appeared, loaded_fields = wait_for_details_response(
+                response_status, loaded_fields = wait_for_details_response(
                     driver, timeout=3
                 )
+
+                if response_status == "verification_mismatch":
+                    next_retry_count = handle_verification_code_mismatch(
+                        driver, wait, vehicle_no, retry_count, max_retries, df, idx
+                    )
+                    if next_retry_count is not None:
+                        retry_count = next_retry_count
+                        continue
+                    return driver, wait, True
+
+                popup_appeared = response_status == "popup"
+                data_appeared = response_status == "data"
 
                 if popup_appeared:
                     print("Popup detected after second Get Details click")
@@ -1074,7 +1135,7 @@ def scrape_vehicle_weights_chhattisgarh(
     skip_db_phases=False,
     remote_url=SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None,
     check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
-):
+    ):
     """
     Vehicle weight lookup and scraping (Chhattisgarh web UI only).
     
@@ -1106,7 +1167,7 @@ def _scrape_vehicle_weights_chhattisgarh_impl(
     df_input,
     skip_db_phases=False,
     check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
-):
+    ):
     # Make a copy to avoid modifying the original
     df = df_input.copy()
 
@@ -1395,28 +1456,38 @@ def _scrape_vehicle_weights_chhattisgarh_impl(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Look up vehicle weights and update the workbook in place.")
-    parser.add_argument("workbook", nargs="?", default="test.xlsx", help="Excel workbook to update")
+    parser = argparse.ArgumentParser(description="Look up vehicle weights and update a CSV or Excel input in place.")
+    parser.add_argument("workbook", nargs="?", default="CHeckpost Aroli jul to nov.csv", help="CSV or Excel file to update")
     parser.add_argument("--sheet", default="Sheet1", help="Worksheet containing vehicle registration numbers")
     args = parser.parse_args()
     EXCEL_PATH = args.workbook
     SHEET_NAME = args.sheet
 
-    df_not_found = pd.read_excel(EXCEL_PATH, sheet_name=SHEET_NAME, dtype=str)
-
-    print(f"Loaded {len(df_not_found)} vehicles from Excel")
+    is_csv_input = EXCEL_PATH.lower().endswith(".csv")
+    if is_csv_input:
+        df_not_found = pd.read_csv(EXCEL_PATH, dtype=str)
+        print(f"Loaded {len(df_not_found)} vehicles from CSV")
+    else:
+        df_not_found = pd.read_excel(EXCEL_PATH, sheet_name=SHEET_NAME, dtype=str)
+        print(f"Loaded {len(df_not_found)} vehicles from Excel sheet '{SHEET_NAME}'")
 
     # Scrape weights and update database immediately
     df_updated = scrape_vehicle_weights_chhattisgarh(df_not_found)
 
-    # Save back to Excel
-    with pd.ExcelFile(EXCEL_PATH) as xls:
-        sheets_dict = {sheet: pd.read_excel(xls, sheet_name=sheet) for sheet in xls.sheet_names}
+    if is_csv_input:
+        df_updated.to_csv(EXCEL_PATH, index=False)
+    else:
+        # Preserve all Excel sheets and update only the selected sheet.
+        with pd.ExcelFile(EXCEL_PATH) as xls:
+            sheets_dict = {
+                sheet: pd.read_excel(xls, sheet_name=sheet)
+                for sheet in xls.sheet_names
+            }
 
-    sheets_dict[SHEET_NAME] = df_updated
+        sheets_dict[SHEET_NAME] = df_updated
 
-    with pd.ExcelWriter(EXCEL_PATH, engine='openpyxl') as writer:
-        for sheet, data in sheets_dict.items():
-            data.to_excel(writer, sheet_name=sheet, index=False)
+        with pd.ExcelWriter(EXCEL_PATH, engine='openpyxl') as writer:
+            for sheet, data in sheets_dict.items():
+                data.to_excel(writer, sheet_name=sheet, index=False)
 
     print(f"[OK] Results saved back to '{EXCEL_PATH}'")

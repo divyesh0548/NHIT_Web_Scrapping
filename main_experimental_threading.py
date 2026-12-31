@@ -535,14 +535,37 @@ def run_ihmcl_web_scrape(vehicle_df):
 
 
 def run_vehicle_weight_web_scrape(vehicle_df, skip_db_phases=True):
-    """Chhattisgarh web scrape after DB prefetch (grid with local fallback)."""
+    """Scrape only rows still missing weights, balancing them across Grid workers."""
+
+    if "Weight" not in vehicle_df.columns:
+        pending_df = vehicle_df.copy()
+    else:
+        def is_empty_weight(value):
+            if pd.isna(value):
+                return True
+            return str(value).strip().lower() in {"", "nan"}
+
+        pending_df = vehicle_df[vehicle_df["Weight"].apply(is_empty_weight)].copy()
+
+    if pending_df.empty:
+        print("  [WEIGHT] No vehicles remain for web scraping.", flush=True)
+        return vehicle_df
 
     def scrape_chunk(chunk, remote_url):
         return scrape_vehicle_weights_chhattisgarh(
             chunk, skip_db_phases=skip_db_phases, remote_url=remote_url
         )
 
-    return _run_selenium_grid_scrape(vehicle_df, scrape_chunk, scrape_label="WEIGHT")
+    scraped_df = _run_selenium_grid_scrape(
+        pending_df, scrape_chunk, scrape_label="WEIGHT"
+    )
+
+    # Keep DB-prefetched rows and merge only scraped rows back by their original index.
+    merged_df = vehicle_df.copy()
+    if scraped_df is not None and not scraped_df.empty:
+        for column in scraped_df.columns:
+            merged_df.loc[scraped_df.index, column] = scraped_df[column]
+    return merged_df
 
 
 def run_rerun_web_scrape(vehicle_df):
