@@ -1,4 +1,5 @@
 import re
+import threading
 
 import numpy as np
 from paddleocr import PaddleOCR
@@ -133,6 +134,8 @@ except TypeError:
     except TypeError:
         paddle_ocr = PaddleOCR(lang="en", use_angle_cls=False, show_log=False)
 
+_paddle_ocr_lock = threading.Lock()
+
 
 def _result_as_mapping(result):
     """Return the dictionary payload from a PaddleOCR result object."""
@@ -199,10 +202,13 @@ def paddle_ocr_image_from_array(image_array, confidence_threshold=0.5):
     if image_array.size == 0:
         return []
 
-    if hasattr(paddle_ocr, "predict"):
-        results = paddle_ocr.predict(image_array)
-    else:
-        results = paddle_ocr.ocr(image_array, cls=False)
+    # PaddleOCR is shared by Selenium worker threads. Keep browser sessions
+    # concurrent while protecting the model inference object itself.
+    with _paddle_ocr_lock:
+        if hasattr(paddle_ocr, "predict"):
+            results = paddle_ocr.predict(image_array)
+        else:
+            results = paddle_ocr.ocr(image_array, cls=False)
 
     return _extract_paddle_texts(results, confidence_threshold)
 

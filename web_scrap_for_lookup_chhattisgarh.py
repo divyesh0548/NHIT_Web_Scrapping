@@ -1,6 +1,5 @@
 import threading
 import time
-from pathlib import Path
 import pandas as pd
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -8,21 +7,28 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
-from urllib3.exceptions import HTTPError
+from selenium.common.exceptions import TimeoutException, WebDriverException
 import psycopg2
+import requests
+import io
+import numpy as np
+from ocr_module import extract_text, special_character_remover
 from psycopg2 import extras
 from typing import Tuple
 from config import DB_HOST, DB_NAME, DB_PASSWORD, DB_PORT, DB_USER, SELENIUM_PROCESSING, SELENIUM_REMOTE_URL
 from selenium_grid_manager import assert_grid_ready
 from vehicle_number_utils import is_vehicle_number_eligible, normalize_vehicle_number
+from PIL import Image
 
-from web_scrap_chhattisgarh_all_data import DETAIL_COLUMNS, extract_vehicle_details, find_vehicle_column
-
-LOOKUP_STATUS = "Chhattisgarh Lookup Status"
 URL = "https://parivahan.gov.in/"
 WAIT_TIME = 30
 ELEMENT_WAIT = 15
+
+# Temporary switch: set to True to use the checkpostmaster lookup phase.
+CHECK_CHECKPOSTMASTER_TABLE = True
+
+CAPTCHA_SELECTOR = "#captcha_image img"        # stable wrapper + img
+REFRESH_SELECTOR = "#captcha_image_btn"        # the circular-arrow button
 
 _thread_remote_url = threading.local()
 
@@ -88,7 +94,7 @@ def setup_driver(remote_url=None):
     try:
         options = webdriver.ChromeOptions()
         
-        # Basic options
+        # Keep the browser headed and allow the site to load images/popups.
         options.add_argument('--disable-gpu')
         options.page_load_strategy = 'normal'
         
@@ -104,14 +110,19 @@ def setup_driver(remote_url=None):
         options.add_argument('--remote-allow-origins=*')
         options.add_argument('--disable-web-security')
         options.add_argument('--allow-running-insecure-content')
+        options.add_argument('--disable-popup-blocking')
+        options.add_argument('--disable-blink-features=AutomationControlled')
+        options.add_experimental_option('excludeSwitches', ['enable-automation'])
+        options.add_experimental_option('useAutomationExtension', False)
         
         # User agent to avoid detection
         options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
         
         # Preferences
         prefs = {
+            "profile.managed_default_content_settings.images": 1,
             "profile.default_content_setting_values.notifications": 2,
-            "profile.default_content_settings.popups": 0
+            "profile.default_content_settings.popups": 1
         }
         options.add_experimental_option("prefs", prefs)
 
@@ -138,7 +149,6 @@ def setup_driver(remote_url=None):
                     driver = webdriver.Chrome(options=minimal_options)
         
         try:
-            driver.set_page_load_timeout(WAIT_TIME)
             driver.maximize_window()
         except Exception as e:
             print(f"  [WARNING] Could not maximize window: {e}")
@@ -394,6 +404,224 @@ def safe_click(driver, wait, xpath, description="element", timeout=15):
         print(f"Error clicking {description}: {e}")
         return False
 
+
+def fill_input_with_events(driver, element, value):
+    """Fill an input and notify the page's JavaScript listeners."""
+    element.click()
+    element.clear()
+    element.send_keys(value)
+    driver.execute_script(
+        """
+        const element = arguments[0];
+        for (const eventName of ['input', 'change', 'keyup', 'blur']) {
+            element.dispatchEvent(new Event(eventName, {bubbles: true}));
+        }
+        """,
+        element,
+    )
+
+
+def get_captcha_element(driver, timeout=10):
+    """Wait for and return the captcha <img> element."""
+    return WebDriverWait(driver, timeout).until(
+        EC.presence_of_element_located((By.CSS_SELECTOR, CAPTCHA_SELECTOR))
+    )
+
+def refresh_captcha(driver, timeout=10):
+    """Click the refresh button and wait for a new captcha image."""
+    old_src = get_captcha_element(driver).get_attribute("src")
+    driver.find_element(By.CSS_SELECTOR, REFRESH_SELECTOR).click()
+
+    def src_changed(d):
+        try:
+            return get_captcha_element(d).get_attribute("src") != old_src
+        except Exception:
+            return False
+
+    WebDriverWait(driver, timeout).until(src_changed)
+    time.sleep(0.5)  # let the glyphs finish rendering
+    return get_captcha_element(driver)
+
+def grab_captcha(driver):
+    """Convenience wrapper: locate element, then extract pixels."""
+    element = get_captcha_element(driver)
+    return get_captcha_image(driver, element)
+
+def get_captcha_from_screenshot(driver, captcha_element):
+    """Take screenshot of captcha element and convert to numpy array"""
+    try:
+        # Take screenshot of the element
+        import os
+        temp_file = "temp_captcha.png"
+        captcha_element.screenshot(temp_file)
+        
+        # Read the image and convert to numpy array
+        img = Image.open(temp_file)
+        # Convert to RGB if needed (screenshots might be RGBA)
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        img_array = np.array(img)
+        
+        # Clean up temp file
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        
+        return img_array
+    except Exception as e:
+        print(f"Error taking screenshot: {e}")
+        raise
+
+
+def _wait_captcha_loaded(driver, img_el, timeout=10):
+    """Wait until the <img> is fully decoded and has real size."""
+    WebDriverWait(driver, timeout).until(
+        lambda d: d.execute_script(
+            "var i=arguments[0];return i.complete && i.naturalWidth>0;", img_el
+        )
+    )
+    time.sleep(0.3)  # let rendering settle
+
+
+def get_captcha_image(driver, captcha_element):
+    """Return the captcha exactly as displayed (no re-download)."""
+    _wait_captcha_loaded(driver, captcha_element)
+    driver.execute_script(
+        "arguments[0].scrollIntoView({block:'center'});", captcha_element
+    )
+    png = captcha_element.screenshot_as_png
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    return np.array(img)
+
+
+def solve_captcha(driver, captcha_locator, input_locator, submit=False,
+                  max_attempts=3, refresh_locator=None):
+    for attempt in range(1, max_attempts + 1):
+        print(f"[CAPTCHA] Attempt {attempt}/{max_attempts}")
+
+        img_el = WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located(captcha_locator)
+        )
+        src_before = img_el.get_attribute("src")
+        array = get_captcha_image(driver, img_el)
+        text = special_character_remover(" ".join(extract_text(array))).strip()
+        print(f"[CAPTCHA] OCR guess: {text!r}")
+
+        if not text:
+            _refresh_captcha(driver, refresh_locator, captcha_locator)
+            continue
+
+        # captcha changed while we were reading it -> discard and retry
+        img_el = driver.find_element(*captcha_locator)
+        if img_el.get_attribute("src") != src_before:
+            print("[CAPTCHA] Image changed during OCR, retrying")
+            continue
+
+        field = WebDriverWait(driver, 10).until(
+            EC.element_to_be_clickable(input_locator)
+        )
+        fill_input_with_events(driver, field, text)
+
+        if not submit:
+            return True
+
+        try:
+            driver.find_element(By.CSS_SELECTOR, "input.btnSubmit").click()
+        except Exception:
+            pass
+        time.sleep(2)
+        if not _captcha_failed(driver):
+            return True
+        _refresh_captcha(driver, refresh_locator, captcha_locator)
+
+    return False
+
+
+def _refresh_captcha(driver, refresh_locator, captcha_locator=None):
+    if not refresh_locator:
+        return
+    try:
+        old_src = None
+        if captcha_locator:
+            old_src = driver.find_element(*captcha_locator).get_attribute("src")
+        driver.find_element(*refresh_locator).click()
+        if captcha_locator:
+            WebDriverWait(driver, 10).until(
+                lambda d: d.find_element(*captcha_locator).get_attribute("src") != old_src
+            )
+        time.sleep(0.5)
+    except Exception:
+        pass
+
+def _captcha_failed(driver):
+    try:
+        el = driver.find_element(By.ID, "WrongCaptchaError")
+        return "display: inline" in (el.get_attribute("style") or "")
+    except Exception:
+        return False
+
+def navigate_and_solve_captcha(driver, plaza_name, max_attempts=5):
+    """Navigate to website and solve captcha. Returns True if successful."""
+    try:
+        # Navigate to the initial URL
+        print("Navigating to IHMCL FASTag portal...")
+        driver.get("https://ihmcl.co.in/fastag-user/")
+        time.sleep(2)  # Wait for page to load
+        
+        # Click on "Buy Monthly FASTag Pass" button
+        print("Clicking on 'Buy Monthly FASTag Pass' button...")
+        buy_button = WebDriverWait(driver, 10).until(
+            EC.element_to_be_clickable((By.LINK_TEXT, "Buy Monthly FASTag Pass"))
+        )
+        buy_button.click()
+        time.sleep(3)  # Wait for new page to load
+        
+        # Retry loop for captcha solving
+        captcha_solved = False
+        for attempt in range(1, max_attempts + 1):
+            print(f"\n=== Captcha Attempt {attempt} of {max_attempts} ===")
+            
+            try:
+                # Select plaza from dropdown
+                # select_plaza_from_dropdown(driver, plaza_name)
+                
+                # Solve captcha and submit
+                success = solve_captcha(driver)
+                
+                if success:
+                    print("Successfully solved captcha and submitted form!")
+                    captcha_solved = True
+                    # Wait for next page to load
+                    time.sleep(2)
+                    return True
+                else:
+                    if attempt < max_attempts:
+                        print(f"Captcha failed. Reloading page for retry {attempt + 1}...")
+                        # Reload the page
+                        driver.refresh()
+                        time.sleep(3)  # Wait for page to reload
+                    else:
+                        print("Max attempts reached. Failed to solve captcha.")
+                        return False
+                        
+            except Exception as e:
+                print(f"Error in attempt {attempt}: {str(e)}")
+                if attempt < max_attempts:
+                    print("Reloading page and retrying...")
+                    driver.refresh()
+                    time.sleep(3)
+                else:
+                    raise
+        
+        return captcha_solved
+        
+    except Exception as e:
+        print(f"Error navigating and solving captcha: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+
 def get_vehicle_weight(driver):
     """Extract vehicle weight (GVW) from txt_laden_wt element."""
     weight = "0"
@@ -444,18 +672,112 @@ def get_vehicle_weight(driver):
 
     return weight
 
-def close_browser(driver):
-    if driver is not None:
-        try:
-            driver.quit()
-        except (WebDriverException, HTTPError, OSError) as exc:
-            print(f"[WARNING] Could not close the browser session: {exc}")
 
+def _is_populated_detail_value(value):
+    """Return True when a vehicle detail field contains an actual response."""
+    if value is None:
+        return False
+
+    value = " ".join(str(value).split()).strip()
+    if not value:
+        return False
+
+    normalized = value.casefold()
+    return not (
+        normalized.startswith("---")
+        or "select" in normalized
+        or normalized in {"none", "n/a", "na"}
+    )
+
+
+def get_loaded_detail_fields(driver):
+    """Read GVW to determine whether Get Details returned vehicle data."""
+    field_locators = {
+        "GVW (In Kg.)": [
+            (By.ID, "txt_laden_wt"),
+            (
+                By.XPATH,
+                "//span[normalize-space()='GVW (In Kg.)']"
+                "/ancestor::div[contains(@class, 'ui-grid-col-3')][1]//input",
+            ),
+        ],
+    }
+
+    loaded_fields = {}
+    for field_name, locators in field_locators.items():
+        for locator in locators:
+            try:
+                element = driver.find_element(*locator)
+                value = element.get_attribute("value") or element.text
+                if _is_populated_detail_value(value):
+                    loaded_fields[field_name] = " ".join(str(value).split()).strip()
+                    break
+            except Exception:
+                continue
+
+    return loaded_fields
+
+
+def details_popup_is_visible(driver):
+    """Return True when the site's visible response dialog is present."""
+    try:
+        return any(
+            element.is_displayed()
+            for element in driver.find_elements(
+                By.XPATH,
+                "//div[contains(@class, 'ui-dialog')]",
+            )
+        )
+    except Exception:
+        return False
+
+
+def wait_for_details_response(driver, timeout=3):
+    """Wait briefly for either the no-data popup or a populated GVW field."""
+    response_deadline = time.monotonic() + timeout
+    while time.monotonic() < response_deadline:
+        if details_popup_is_visible(driver):
+            return True, False, {}
+
+        loaded_fields = get_loaded_detail_fields(driver)
+        if loaded_fields:
+            return False, True, loaded_fields
+
+        time.sleep(0.5)
+
+    return False, False, {}
+
+
+def click_get_details(driver, wait):
+    """Click the page's Get Details button."""
+    def enabled_button(d):
+        button = d.find_element(By.ID, "getdetails")
+        disabled = button.get_attribute("disabled")
+        classes = button.get_attribute("class") or ""
+        if button.is_displayed() and button.is_enabled() and not disabled and "ui-state-disabled" not in classes:
+            return button
+        return False
+
+    print("Waiting for Get Details button to be enabled...")
+    get_details_btn = WebDriverWait(driver, 15).until(enabled_button)
+    driver.execute_script(
+        "arguments[0].scrollIntoView({block: 'center'});", get_details_btn
+    )
+    try:
+        get_details_btn.click()
+    except Exception as click_error:
+        print(f"[WARN] Native Get Details click failed: {click_error}; using JS fallback")
+        driver.execute_script("arguments[0].click();", get_details_btn)
+    print("[OK] Get Details clicked")
 
 def restart_browser_and_continue(driver):
     """Restart browser and continue."""
     print(f"\n[RESTART] RESTARTING BROWSER...")
-    close_browser(driver)
+    try:
+        driver.quit()
+        print("Closed current browser session")
+    except:
+        print("Could not properly close browser")
 
     time.sleep(3)
 
@@ -469,7 +791,7 @@ def restart_browser_and_continue(driver):
     print("Re-navigating to tax page...")
     if not navigate_to_tax_page(new_driver, new_wait):
         print("Could not navigate to tax page after restart — aborting")
-        close_browser(new_driver)
+        new_driver.quit()
         return None, None
 
     print("[OK] Browser restarted successfully")
@@ -557,133 +879,178 @@ def insert_vehicle_to_checkpost(cursor, veh_reg_no, weight):
     except Exception as e:
         return False, f"Error: {e}", None
 
-def visible_lookup_message(driver):
-    for content in driver.find_elements(By.CSS_SELECTOR, "#popup_content, #PendingDialog_content, #Errorfirm_content"):
-        if content.is_displayed():
-            alerts = [alert.text.strip() for alert in content.find_elements(By.CSS_SELECTOR, "[role=alert]")]
-            message = " ".join(filter(None, alerts)) or content.text.strip()
-            if content.get_attribute("id") == "popup_content" and "verification code mismatch" in message.casefold():
-                return "mismatch", content
-            return "message", message or "The site displayed a message."
-    return False
+def process_single_vehicle(driver, wait, vehicle_no, idx, df):
+    """Process a single vehicle - extract weight only."""
+    max_retries = 5
+    retry_count = 0
 
-
-def lookup_result(driver, vehicle_no):
-    """Read a refreshed form only when it contains data for this registration."""
-    details = extract_vehicle_details(driver)
-    if normalize_vehicle_number(details.get("Vehicle No.")) != vehicle_no:
-        return False
-    # Vehicle Type is already populated on the empty reference form.
-    identity_fields = ("Chassis No.", "Owner/Firm Name", "Owner Type", "Vehicle Class",
-                       "GVW (In Kg.)", "Permit/Authorization No.", "Insurance Validity",
-                       "Fitness Validity", "Road Tax Validity", "Permit Validity", "PUCC Validity")
-    if any(details.get(label) for label in identity_fields):
-        return "details", details
-    return False
-
-
-def save_captcha_image(driver, vehicle_no, challenge_number):
-    """Save the currently rendered CAPTCHA for this vehicle before submission."""
-    image_locator = (By.CSS_SELECTOR, "#captcha_image img")
-    try:
-        image = driver.find_element(*image_locator)
-        image_dir = Path(__file__).resolve().parent / "temp" / vehicle_no
-        image_dir.mkdir(parents=True, exist_ok=True)
-        image_path = image_dir / f"captcha_{challenge_number:03d}.png"
-        image.screenshot(str(image_path))
-        print(f"[{vehicle_no}] CAPTCHA image saved to {image_path}", flush=True)
-        return image_path
-    except (WebDriverException, OSError) as exc:
-        print(f"[{vehicle_no}] Could not save CAPTCHA image: {exc}", flush=True)
-        return None
-
-
-def submit_vehicle_lookup(driver, wait, vehicle_no):
-    locator = (By.CSS_SELECTOR, "#taxcollodc input[type=text][maxlength='10']")
-    retry_verification = False
-    challenge_number = 0
-    while True:
-        field = wait.until(EC.element_to_be_clickable(locator))
-        if field.get_attribute("value") != vehicle_no:
-            field.clear()
-            field.send_keys(vehicle_no)
-        manual = retry_verification or any(el.is_displayed() for el in driver.find_elements(By.ID, "captcha_image"))
-        button = wait.until(EC.element_to_be_clickable((By.ID, "getdetails")))
-        if manual:
-            challenge_number += 1
-            wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#captcha_image img")))
-            save_captcha_image(driver, vehicle_no, challenge_number)
-            # Detect submission separately from the human's time to read and enter the code.
-            driver.execute_script(
-                "arguments[0].dataset.lookupSubmitted = ''; "
-                "arguments[0].addEventListener('click', function () { this.dataset.lookupSubmitted = 'yes'; }, "
-                "{capture: true, once: true});", button
-            )
-            print(f"[{vehicle_no}] Enter the current CAPTCHA in the browser and click Get Details.", flush=True)
-            WebDriverWait(driver, 300, ignored_exceptions=(StaleElementReferenceException,)).until(lambda current: (
-                EC.staleness_of(button)(current) or visible_lookup_message(current)
-                or button.get_attribute("data-lookup-submitted") == "yes"
-            ))
-        else:
-            button.click()
-
-        def response(current):
-            return visible_lookup_message(current) or (EC.staleness_of(field)(current) and lookup_result(current, vehicle_no))
-
-        kind, result = WebDriverWait(driver, WAIT_TIME, ignored_exceptions=(StaleElementReferenceException,)).until(response)
-        if kind != "mismatch":
-            return kind, result
-        # The popup's own OK action refreshes the form and issues a new challenge.
-        image_locator = (By.CSS_SELECTOR, "#captcha_image img")
-        previous_images = driver.find_elements(*image_locator)
-        old_image = previous_images[0] if previous_images else None
-        old_src = old_image.get_attribute("src") if old_image is not None else None
-        result.find_element(By.XPATH, ".//button[normalize-space(.)='Ok' or normalize-space(.)='OK']").click()
-        wait.until(EC.invisibility_of_element_located((By.ID, "popup_content")))
-        if old_image is not None:
-            wait.until(lambda current: EC.staleness_of(old_image)(current) or old_image.get_attribute("src") != old_src)
-        wait.until(EC.visibility_of_element_located(image_locator))
-        retry_verification = True
-        print(f"[{vehicle_no}] Verification code mismatch. Retrying the same vehicle.", flush=True)
-
-
-def process_single_vehicle(driver, wait, vehicle_no, idx, df, full_details=False):
-    """Keep the current row pending across browser restarts."""
-    message = "Browser unavailable"
-    for attempt in range(3):
+    while retry_count <= max_retries:
         try:
-            if attempt:
-                driver, wait = restart_browser_and_continue(driver)
-                if driver is None:
+            print(f"\n{'='*50}")
+            print(f"Processing {idx+1}/{len(df)} — Vehicle: {vehicle_no} (Attempt {retry_count + 1})")
+            print(f"{'='*50}")
+
+            print("Quick refreshing page...")
+            driver.execute_script("location.reload()")
+            time.sleep(2)
+
+            vehicle_input_xpath = "//input[@type='text' and @maxlength='10']"
+
+            print("Waiting for Vehicle Number input to be interactable...")
+            try:
+                input_element = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((By.XPATH, vehicle_input_xpath)))
+                print("[OK] Vehicle Number input found and ready")
+            except TimeoutException:
+                print("[ERROR] Timeout: could not find Vehicle Number input")
+                if retry_count < max_retries:
+                    retry_count += 1
+                    print(f"[RETRY] Attempting browser restart ({retry_count}/{max_retries})...")
+                    new_driver, new_wait = restart_browser_and_continue(driver)
+                    if new_driver:
+                        driver = new_driver
+                        wait = new_wait
+                        continue
+                    else:
+                        break
+                else:
+                    print("[ERROR] Max retries reached")
+                    df.at[idx, "Weight"] = "Error - Input Not Found"
+                    return driver, wait, False
+
+            try:
+                popup_xpath = "//div[contains(@class,'ui-dialog') and contains(@style,'display: block')]"
+                popup = WebDriverWait(driver, 2).until(EC.visibility_of_element_located((By.XPATH, popup_xpath)))
+                if popup:
+                    ok_button_xpath = "//div[contains(@class,'ui-dialog')]//button[.//span[contains(text(),'OK') or contains(text(),'Ok')]]"
+                    safe_click(driver, wait, ok_button_xpath, "OK button on popup")
+            except TimeoutException:
+                pass
+
+            try:
+                input_element = WebDriverWait(driver, 5).until(EC.element_to_be_clickable((By.XPATH, vehicle_input_xpath)))
+                fill_input_with_events(driver, input_element, vehicle_no)
+                print("[OK] Vehicle number entered")
+            except:
+                input_element.clear()
+                input_element.send_keys(vehicle_no)
+                print("[OK] Vehicle number entered")
+
+            if not solve_captcha(
+                driver,
+                captcha_locator=(By.CSS_SELECTOR, "img[src*='DispplayCaptcha']"),
+                input_locator=(
+                    By.XPATH,
+                    "//img[contains(@src,'DispplayCaptcha')]/following::input[1]",
+                ),
+                submit=False,
+                max_attempts=3,
+                refresh_locator=(By.ID, "captcha_image_btn"),
+            ):
+                raise RuntimeError("Could not solve CAPTCHA")
+
+            click_get_details(driver, wait)
+
+            print("Waiting 3 seconds for vehicle details...")
+            popup_appeared = False
+            data_appeared = False
+            loaded_fields = {}
+            popup_appeared, data_appeared, loaded_fields = wait_for_details_response(
+                driver, timeout=3
+            )
+
+            if popup_appeared:
+                print("Popup detected - no data available")
+            elif data_appeared:
+                print(
+                    "[OK] Vehicle details loaded: "
+                    + ", ".join(
+                        f"{name}={value}" for name, value in loaded_fields.items()
+                    )
+                )
+            else:
+                print(
+                    "[WARNING] No popup or GVW after first click; "
+                    "clicking Get Details again..."
+                )
+                click_get_details(driver, wait)
+                print("Waiting another 3 seconds for vehicle details...")
+                popup_appeared, data_appeared, loaded_fields = wait_for_details_response(
+                    driver, timeout=3
+                )
+
+                if popup_appeared:
+                    print("Popup detected after second Get Details click")
+                elif data_appeared:
+                    print(
+                        "[OK] Vehicle details loaded after second click: "
+                        + ", ".join(
+                            f"{name}={value}" for name, value in loaded_fields.items()
+                        )
+                    )
+
+            if popup_appeared:
+                ok_button_xpath = "//div[contains(@class,'ui-dialog')]//button[.//span[contains(text(),'OK') or contains(text(),'Ok')]]"
+                safe_click(driver, wait, ok_button_xpath, "OK button on popup")
+                df.at[idx, "Weight"] = "N/A"
+                print("[OK] Marked as N/A (no data available)")
+                return driver, wait, True
+
+            elif data_appeared:
+                weight = get_vehicle_weight(driver)
+                df.at[idx, "Weight"] = weight
+                print(f"[OK] Weight extracted: {weight}")
+                return driver, wait, True
+
+            else:
+                # Neither a popup nor GVW appeared. Reset the page and run the
+                # existing vehicle flow again without closing the browser.
+                print(
+                    "[WARNING] Get Details returned neither a popup nor GVW "
+                    "(In Kg.); clicking Reset All..."
+                )
+                if retry_count < max_retries:
+                    try:
+                        safe_click(
+                            driver,
+                            wait,
+                            "//*[@id='getdetails1']",
+                            "Reset All button",
+                        )
+                        retry_count += 1
+                        print(
+                            f"[RETRY] Running the vehicle flow again for {vehicle_no} "
+                            f"({retry_count}/{max_retries})..."
+                        )
+                        continue
+                    except Exception as reset_error:
+                        print(f"[ERROR] Could not click Reset All: {reset_error}")
+
+                print(
+                    f"[SKIP] GVW (In Kg.) did not load for {vehicle_no} "
+                    "after all Reset All retries"
+                )
+                df.at[idx, "Weight"] = "N/A"
+                return driver, wait, True
+
+        except Exception as e:
+            print(f"Error processing {vehicle_no}: {e}")
+            if retry_count < max_retries:
+                retry_count += 1
+                print(f"[RETRY] Attempting browser restart ({retry_count}/{max_retries})...")
+                new_driver, new_wait = restart_browser_and_continue(driver)
+                if new_driver:
+                    driver = new_driver
+                    wait = new_wait
                     continue
-            driver.refresh()
-            kind, result = submit_vehicle_lookup(driver, wait, vehicle_no)
-            if kind == "message":
-                if full_details:
-                    df.at[idx, LOOKUP_STATUS] = result
-                elif "not found" in result.lower() or "no record" in result.lower():
-                    df.at[idx, "Weight"] = "N/A"
-                print(f"[{vehicle_no}] {result}")
+                else:
+                    break
+            else:
+                print("[ERROR] Max retries reached")
+                df.at[idx, "Weight"] = "Error"
                 return driver, wait, False
 
-            if full_details:
-                for label, value in result.items():
-                    df.at[idx, label] = value
-                df.at[idx, LOOKUP_STATUS] = "OK"
-            weight = result.get("GVW (In Kg.)", "")
-            if weight or not full_details:
-                df.at[idx, "Weight"] = weight
-            return driver, wait, True
-        except TimeoutException:
-            message = "Timed out waiting for the vehicle lookup"
-        except (WebDriverException, HTTPError, OSError) as exc:
-            message = f"Browser connection failed: {exc}"
-        print(f"[{vehicle_no}] {message} (attempt {attempt + 1}/3)")
-    close_browser(driver)
-    if full_details:
-        df.at[idx, LOOKUP_STATUS] = f"Pending - {message}"
-    return None, None, False
-
+    df.at[idx, "Weight"] = "Error - Max Retries"
+    return driver, wait, False
 
 def check_vehicle_in_database(cursor, vehicle_no, table_name):
     """Check if vehicle exists in database table and return weight if found."""
@@ -703,9 +1070,11 @@ def check_vehicle_in_database(cursor, vehicle_no, table_name):
         return None
 
 def scrape_vehicle_weights_chhattisgarh(
-    df_input, skip_db_phases=False, remote_url=SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None,
-    *, full_details=False, on_row_processed=None
-    ):
+    df_input,
+    skip_db_phases=False,
+    remote_url=SELENIUM_REMOTE_URL if SELENIUM_PROCESSING else None,
+    check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
+):
     """
     Vehicle weight lookup and scraping (Chhattisgarh web UI only).
     
@@ -715,6 +1084,7 @@ def scrape_vehicle_weights_chhattisgarh(
     skip_db_phases: if True, skip DB steps (caller already ran parallel_prefetch_vehicle_db_weights).
     remote_url: defaults to the configured browser mode. Pass a URL to select a Grid
     explicitly or None to use local Chrome.
+    check_checkpostmaster: if False, skip the checkpostmaster lookup phase.
     """
     print("=" * 80)
     print("STARTING VEHICLE WEIGHT LOOKUP AND SCRAPING (CHHATTISGARH)")
@@ -724,26 +1094,32 @@ def scrape_vehicle_weights_chhattisgarh(
 
     _thread_remote_url.value = remote_url
     try:
-        return _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases, full_details, on_row_processed)
+        return _scrape_vehicle_weights_chhattisgarh_impl(
+            df_input,
+            skip_db_phases,
+            check_checkpostmaster,
+        )
     finally:
         _thread_remote_url.value = None
 
-def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, full_details=False, on_row_processed=None):
+def _scrape_vehicle_weights_chhattisgarh_impl(
+    df_input,
+    skip_db_phases=False,
+    check_checkpostmaster=CHECK_CHECKPOSTMASTER_TABLE,
+):
     # Make a copy to avoid modifying the original
     df = df_input.copy()
 
-    try:
-        veh_col = find_vehicle_column(df)
-    except ValueError as exc:
-        print(f"[ERROR] {exc}")
+    # Find vehicle number column (flexible naming)
+    veh_col = None
+    for col in df.columns:
+        if 'veh' in col.lower() and 'reg' in col.lower():
+            veh_col = col
+            break
+    
+    if veh_col is None:
+        print("[ERROR] Could not find vehicle number column in dataframe")
         return df
-
-    if full_details:
-        for label in [*DETAIL_COLUMNS, LOOKUP_STATUS]:
-            if label not in df.columns:
-                df[label] = ""
-            else:
-                df[label] = df[label].fillna("").astype(str)
 
     if "Weight" not in df.columns:
         df["Weight"] = ""
@@ -751,8 +1127,6 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
     df[veh_col] = df[veh_col].apply(normalize_vehicle_number)
     invalid_vehicle_mask = ~df[veh_col].apply(is_vehicle_number_eligible)
     invalid_vehicle_count = int(invalid_vehicle_mask.sum())
-    if full_details:
-        df.loc[invalid_vehicle_mask, LOOKUP_STATUS] = "Invalid vehicle number"
     if invalid_vehicle_count:
         print(
             f"[INFO] Skipping {invalid_vehicle_count} vehicle numbers outside eligible length range "
@@ -767,7 +1141,7 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
 
     # Connect to database
     conn = get_db_connection()
-    if not conn and not full_details:
+    if not conn:
         print("[ERROR] Could not connect to database")
         return df
 
@@ -780,30 +1154,35 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
     checkpostmaster_total = 0
     capacity_total = 0
 
-    if conn and not skip_db_phases and not full_details:
+    if not skip_db_phases:
         cursor = conn.cursor()
 
-        print("\n" + "="*80)
-        print("STEP 1: Checking checkpostmaster table...")
-        print("="*80)
+        if check_checkpostmaster:
+            print("\n" + "="*80)
+            print("STEP 1: Checking checkpostmaster table...")
+            print("="*80)
 
-        for idx, row in df.iterrows():
-            vehicle_no = normalize_vehicle_number(row[veh_col])
-            if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
-                continue
-            current_weight = df.at[idx, "Weight"]
-            if current_weight and str(current_weight).strip() and str(current_weight) != 'nan':
-                continue
+            for idx, row in df.iterrows():
+                vehicle_no = normalize_vehicle_number(row[veh_col])
+                if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
+                    continue
+                current_weight = df.at[idx, "Weight"]
+                if current_weight and str(current_weight).strip() and str(current_weight) != 'nan':
+                    continue
 
-            weight = check_vehicle_in_database(cursor, vehicle_no, "checkpostmaster")
-            if weight is not None:
-                df.at[idx, "Weight"] = str(weight)
-                print(f"  [FOUND] {vehicle_no}: Weight = {weight} (from checkpostmaster)")
+                weight = check_vehicle_in_database(cursor, vehicle_no, "checkpostmaster")
+                if weight is not None:
+                    df.at[idx, "Weight"] = str(weight)
+                    print(f"  [FOUND] {vehicle_no}: Weight = {weight} (from checkpostmaster)")
 
-        checkpostmaster_total = sum(
-            1 for idx in df.index if _cell_is_checkpostmaster_weight(df.at[idx, "Weight"])
-        )
-        print(f"Found {checkpostmaster_total} vehicles in checkpostmaster table")
+            checkpostmaster_total = sum(
+                1 for idx in df.index if _cell_is_checkpostmaster_weight(df.at[idx, "Weight"])
+            )
+            print(f"Found {checkpostmaster_total} vehicles in checkpostmaster table")
+        else:
+            print("\n" + "="*80)
+            print("STEP 1: Skipping checkpostmaster table lookup (disabled by boolean)")
+            print("="*80)
 
         print("\n" + "="*80)
         print("STEP 2: Checking capacity_vehicle_numbers table for remaining vehicles...")
@@ -829,7 +1208,7 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
         print(f"Found {capacity_total} vehicles in capacity_vehicle_numbers table")
     else:
         print("\n" + "="*80)
-        print("STEP 1–2: Skipped (web details requested or weights pre-filled)")
+        print("STEP 1–2: Skipped (DB phases already done by caller)")
         print("="*80)
         checkpostmaster_total = sum(
             1 for idx in df.index if _cell_is_checkpostmaster_weight(df.at[idx, "Weight"])
@@ -845,13 +1224,10 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
         if pd.isna(weight):
             return True
         weight_str = str(weight).strip()
-        return weight_str in {"", "nan"} or weight_str.startswith("Error")
+        return weight_str == "" or weight_str == "nan"
     
     # Filter vehicles that need scraping (empty weight)
-    if full_details:
-        remaining_mask = df[LOOKUP_STATUS].ne("OK") | df["Vehicle No."].map(normalize_vehicle_number).ne(df[veh_col])
-    else:
-        remaining_mask = df["Weight"].apply(is_empty_weight)
+    remaining_mask = df["Weight"].apply(is_empty_weight)
     remaining_df = df[remaining_mask].copy()
     remaining_count = len(remaining_df)
     
@@ -889,8 +1265,7 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
         driver = setup_driver()
         if not driver:
             print("[ERROR] Could not start browser — skipping web scraping")
-            if conn:
-                conn.close()
+            conn.close()
             return df
 
         wait = WebDriverWait(driver, WAIT_TIME)
@@ -922,76 +1297,69 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
 
         if not nav_success:
             print("[ERROR] Could not navigate to tax page — skipping web scraping")
-            if driver:
-                driver.quit()
-            if conn:
-                conn.close()
+            driver.quit()
+            conn.close()
             return df
 
         # Process remaining vehicles
         start_time = time.perf_counter()
 
-        try:
-            for remaining_idx, row in remaining_df.iterrows():
-                vehicle_no = normalize_vehicle_number(row[veh_col])
-                if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
-                    continue
+        for remaining_idx, row in remaining_df.iterrows():
+            vehicle_no = normalize_vehicle_number(row[veh_col])
+            if not vehicle_no or not is_vehicle_number_eligible(vehicle_no):
+                continue
 
-                driver, wait, success = process_single_vehicle(
-                    driver, wait, vehicle_no, remaining_idx, df, full_details
-                )
-                if on_row_processed is not None:
-                    on_row_processed(df, remaining_idx)
-                if driver is None:
-                    print("The browser could not recover. Remaining vehicles are pending.")
-                    break
-                weight = df.at[remaining_idx, "GVW (In Kg.)" if full_details else "Weight"]
+            # Process single vehicle (use remaining_df index)
+            driver, wait, success = process_single_vehicle(driver, wait, vehicle_no, remaining_idx, remaining_df)
 
-                if success:
-                    scraped_count += 1
+            weight = remaining_df.at[remaining_idx, "Weight"]
+            # Always copy into main df (weights, N/A, errors) for result file / S3 output
+            df.at[remaining_idx, "Weight"] = weight
 
-                    # Store in database if weight is valid
-                    if (conn or not full_details) and weight and weight not in ["N/A", "Error", "Error - Input Not Found",
-                                                 "Error - Browser Restart Failed", "Error - Max Retries", "-"]:
-                        try:
-                            # Check and restore connection if needed
-                            conn = check_and_restore_db_connection(conn)
-                            if conn is None:
-                                continue
+            if success:
+                scraped_count += 1
 
-                            cursor = conn.cursor()
-                            success_insert, message, table_name = insert_vehicle_to_checkpost(cursor, vehicle_no, weight)
-                            conn.commit()
-
-                            if success_insert:
-                                # Check if it was an update or insert based on message
-                                if "Updated" in message:
-                                    db_updated_count += 1
-                                    if table_name == "checkpostmaster":
-                                        checkpostmaster_updated += 1
-                                else:
-                                    db_added_count += 1
-                                    if table_name == "checkpostmaster":
-                                        checkpostmaster_added += 1
-                                    elif table_name == "capacity_vehicle_numbers":
-                                        capacity_added += 1
-                                print(f"[DB-OK] {vehicle_no}: {message}")
+                # Store in database if weight is valid
+                if weight and weight not in ["N/A", "Error", "Error - Input Not Found",
+                                             "Error - Browser Restart Failed", "Error - Max Retries", "-"]:
+                    try:
+                        # Check and restore connection if needed
+                        conn = check_and_restore_db_connection(conn)
+                        if conn is None:
+                            continue
+                        
+                        cursor = conn.cursor()
+                        success_insert, message, table_name = insert_vehicle_to_checkpost(cursor, vehicle_no, weight)
+                        conn.commit()
+                        
+                        if success_insert:
+                            # Check if it was an update or insert based on message
+                            if "Updated" in message:
+                                db_updated_count += 1
+                                if table_name == "checkpostmaster":
+                                    checkpostmaster_updated += 1
                             else:
-                                # Even if insert failed (e.g., already exists), log it
-                                print(f"[DB-INFO] {vehicle_no}: {message}")
-                        except Exception as e:
-                            print(f"[DB-ERROR] {vehicle_no}: {e}")
-                            try:
-                                conn.rollback()
-                            except:
-                                pass
+                                db_added_count += 1
+                                if table_name == "checkpostmaster":
+                                    checkpostmaster_added += 1
+                                elif table_name == "capacity_vehicle_numbers":
+                                    capacity_added += 1
+                            print(f"[DB-OK] {vehicle_no}: {message}")
+                        else:
+                            # Even if insert failed (e.g., already exists), log it
+                            print(f"[DB-INFO] {vehicle_no}: {message}")
+                    except Exception as e:
+                        print(f"[DB-ERROR] {vehicle_no}: {e}")
+                        try:
+                            conn.rollback()
+                        except:
+                            pass
 
-                    print(f"Progress: {scraped_count}/{remaining_count} scraped | {db_added_count} added, {db_updated_count} updated in DB")
+                print(f"Progress: {scraped_count}/{remaining_count} scraped | {db_added_count} added, {db_updated_count} updated in DB")
+            
+            time.sleep(1)
 
-                time.sleep(1)
-
-        finally:
-            close_browser(driver)
+        driver.quit()
         
         # Calculate execution time
         elapsed = time.perf_counter() - start_time
@@ -1023,69 +1391,32 @@ def _scrape_vehicle_weights_chhattisgarh_impl(df_input, skip_db_phases=False, fu
 
     return df
 
-def save_lookup_results(path, sheet_name, original, updated, row_index=None):
-    """Write changed values and newly discovered headers to the selected worksheet."""
-    from pathlib import Path
-    from tempfile import NamedTemporaryFile
-    from openpyxl import load_workbook
-
-    path = Path(path)
-    workbook = load_workbook(path, keep_vba=path.suffix.lower() == ".xlsm")
-    temporary_path = None
-    try:
-        sheet = workbook[sheet_name]
-        headers = {cell.value: cell.column for cell in sheet[1]}
-        for name in updated.columns:
-            if name not in headers:
-                headers[name] = sheet.max_column + 1
-                sheet.cell(1, headers[name], name)
-            indices = updated.index if row_index is None else (row_index,)
-            for idx in indices:
-                row = int(original.index.get_loc(idx)) + 2
-                value = updated.at[idx, name]
-                previous = original.at[idx, name] if name in original else None
-                value = None if pd.isna(value) or value == "" else str(value)
-                previous = None if pd.isna(previous) or previous == "" else str(previous)
-                if value != previous:
-                    cell = sheet.cell(row, headers[name])
-                    cell.value = value
-                    if value is not None:
-                        cell.data_type = "s"
-        with NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as temporary:
-            temporary_path = Path(temporary.name)
-        workbook.save(temporary_path)
-        workbook.close()
-        temporary_path.replace(path)
-    finally:
-        workbook.close()
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-
-
+# Example usage when running standalone
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Look up vehicle details and update the workbook in place.")
-    parser.add_argument("workbook", nargs="?", default="VRN_File.xlsx", help="Excel workbook to update")
+    parser = argparse.ArgumentParser(description="Look up vehicle weights and update the workbook in place.")
+    parser.add_argument("workbook", nargs="?", default="test.xlsx", help="Excel workbook to update")
     parser.add_argument("--sheet", default="Sheet1", help="Worksheet containing vehicle registration numbers")
-    parser.add_argument("--weights-only", action="store_true", help="Only look up missing weights")
     args = parser.parse_args()
     EXCEL_PATH = args.workbook
     SHEET_NAME = args.sheet
 
-    df_not_found = pd.read_excel(EXCEL_PATH, sheet_name=SHEET_NAME, dtype=str, keep_default_na=False)
+    df_not_found = pd.read_excel(EXCEL_PATH, sheet_name=SHEET_NAME, dtype=str)
 
     print(f"Loaded {len(df_not_found)} vehicles from Excel")
 
     # Scrape weights and update database immediately
-    def checkpoint(updated, idx):
-        save_lookup_results(EXCEL_PATH, SHEET_NAME, df_not_found, updated, row_index=idx)
+    df_updated = scrape_vehicle_weights_chhattisgarh(df_not_found)
 
-    df_updated = scrape_vehicle_weights_chhattisgarh(
-        df_not_found, full_details=not args.weights_only, on_row_processed=checkpoint
-    )
+    # Save back to Excel
+    with pd.ExcelFile(EXCEL_PATH) as xls:
+        sheets_dict = {sheet: pd.read_excel(xls, sheet_name=sheet) for sheet in xls.sheet_names}
 
-    save_lookup_results(EXCEL_PATH, SHEET_NAME, df_not_found, df_updated)
+    sheets_dict[SHEET_NAME] = df_updated
+
+    with pd.ExcelWriter(EXCEL_PATH, engine='openpyxl') as writer:
+        for sheet, data in sheets_dict.items():
+            data.to_excel(writer, sheet_name=sheet, index=False)
 
     print(f"[OK] Results saved back to '{EXCEL_PATH}'")
-
