@@ -1,0 +1,7 @@
+@web_scrap_reg_date_fuel_type.py I want to develop a web scraping program Just like @web_scrap_for_lookup_chhattisgarh.py this, but state and data will be different.
+
+Select the state "Kerala". Select option after selecting state "VEHICLE TAX COLLECTION (OTHER STATE)".
+
+I want "Registration Date" and "Fuel" details for each vehicle. Refer this page, which will show details @reference.html .
+
+Develop the program with a selenium hub support and also normal web scraping. provide a bool for that. @.env:15-22 Jusr like this.
