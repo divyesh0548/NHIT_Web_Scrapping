@@ -25,11 +25,13 @@ from config import (
     DB_USER,
     MAX_SELENIUM_GRID_NODES,
     SELENIUM_AUTO_MANAGE_NODES,
+    SELENIUM_MAX_PARALLEL_SESSIONS,
     SELENIUM_PROCESSING,
     SELENIUM_REMOTE_URL,
 )
 from selenium_grid_manager import (
     assert_grid_ready,
+    get_grid_capacity,
     split_dataframe as split_df_for_grid,
     start_managed_nodes,
     stop_managed_nodes,
@@ -429,12 +431,15 @@ def _run_selenium_grid_scrape(vehicle_df, scrape_fn, scrape_label="WEB SCRAPE", 
         print(f"  [{scrape_label}] Running local Chrome (single browser)...", flush=True)
         return scrape_fn(vehicle_df, None)
 
-    chunks = split_df_for_grid(vehicle_df, MAX_SELENIUM_GRID_NODES)
-    if not chunks:
+    if vehicle_df is None or vehicle_df.empty:
         return vehicle_df
 
+    # Nodes and browser sessions are different limits. For example, 3 nodes
+    # with SE_NODE_MAX_SESSIONS=5 provide 15 concurrent browser sessions.
+    requested_workers = max(1, min(SELENIUM_MAX_PARALLEL_SESSIONS, len(vehicle_df)))
     print(
-        f"  [SELENIUM GRID] {scrape_label}: {len(chunks)} chunk(s) -> {SELENIUM_REMOTE_URL} "
+        f"  [SELENIUM GRID] {scrape_label}: requesting {requested_workers} session(s) "
+        f"-> {SELENIUM_REMOTE_URL} "
         f"(auto_nodes={SELENIUM_AUTO_MANAGE_NODES})",
         flush=True,
     )
@@ -445,10 +450,39 @@ def _run_selenium_grid_scrape(vehicle_df, scrape_fn, scrape_label="WEB SCRAPE", 
 
     try:
         if SELENIUM_AUTO_MANAGE_NODES:
-            managed_nodes = start_managed_nodes(len(chunks))
-            wait_for_grid_ready(SELENIUM_REMOTE_URL)
+            node_count = min(MAX_SELENIUM_GRID_NODES, requested_workers)
+            managed_nodes = start_managed_nodes(node_count)
+            wait_for_grid_ready(
+                SELENIUM_REMOTE_URL,
+                min_nodes=node_count,
+                min_sessions=1,
+            )
         else:
-            assert_grid_ready(SELENIUM_REMOTE_URL)
+            assert_grid_ready(
+                SELENIUM_REMOTE_URL,
+                min_sessions=1,
+            )
+
+        capacity = get_grid_capacity(SELENIUM_REMOTE_URL)
+        registered_sessions = int(capacity.get("total_max_sessions") or 0)
+        if registered_sessions < 1:
+            raise RuntimeError(
+                "Selenium Grid has no usable session slots after its nodes registered"
+            )
+
+        worker_count = min(requested_workers, registered_sessions)
+        if worker_count < requested_workers:
+            print(
+                f"  [SELENIUM GRID] Requested {requested_workers} session(s), but the "
+                f"Grid registered only {registered_sessions}; using {worker_count} session(s).",
+                flush=True,
+            )
+
+        chunks = split_df_for_grid(vehicle_df, worker_count)
+        print(
+            f"  [SELENIUM GRID] Starting {len(chunks)} concurrent worker session(s)",
+            flush=True,
+        )
 
         result_frames = []
         failures = []

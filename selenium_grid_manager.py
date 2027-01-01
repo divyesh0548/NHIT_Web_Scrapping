@@ -50,6 +50,11 @@ def max_parallel_sessions():
     return max(1, int(SELENIUM_MAX_PARALLEL_SESSIONS))
 
 
+def get_grid_capacity(remote_url=SELENIUM_REMOTE_URL):
+    """Return the currently registered Grid nodes and their session capacity."""
+    return _grid_status(remote_url)
+
+
 def run_docker_command(args, check=True):
     completed = subprocess.run(args, capture_output=True, text=True, check=False)
     if check and completed.returncode != 0:
